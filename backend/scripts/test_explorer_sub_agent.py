@@ -723,7 +723,7 @@ def _section_6_dual_emit_sse(sb_admin, user_id, token, fixtures) -> tuple[int, i
     thread_resp = requests.post(
         f"{h.BASE_URL}/api/threads",
         headers=h.auth_headers(token),
-        json={"title": "Phase 5 Explorer dual-emit test"},
+        json=h.thread_body(token, "Phase 5 Explorer dual-emit test"),
         timeout=10,
     )
     if thread_resp.status_code != 200:
@@ -868,7 +868,7 @@ def _section_7_multi_sub_agent(sb_admin, user_id, token, fixtures) -> tuple[int,
     thread_resp = requests.post(
         f"{h.BASE_URL}/api/threads",
         headers=h.auth_headers(token),
-        json={"title": "Phase 5 multi-sub-agent test"},
+        json=h.thread_body(token, "Phase 5 multi-sub-agent test"),
         timeout=10,
     )
     if thread_resp.status_code != 200:
@@ -955,7 +955,7 @@ def _section_8_jsonb_persistence(sb_admin, user_id, token, fixtures) -> tuple[in
     thread_resp = requests.post(
         f"{h.BASE_URL}/api/threads",
         headers=h.auth_headers(token),
-        json={"title": "Phase 5 JSONB persistence test"},
+        json=h.thread_body(token, "Phase 5 JSONB persistence test"),
         timeout=10,
     )
     if thread_resp.status_code != 200:
@@ -1225,7 +1225,7 @@ def _section_10_pitfall_8_carry_forward(sb_admin, user_id, token, fixtures) -> t
     thread_resp = requests.post(
         f"{h.BASE_URL}/api/threads",
         headers=h.auth_headers(token),
-        json={"title": "Phase 5 Pitfall 8 carry-forward test"},
+        json=h.thread_body(token, "Phase 5 Pitfall 8 carry-forward test"),
         timeout=10,
     )
     if thread_resp.status_code != 200:

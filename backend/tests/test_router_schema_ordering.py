@@ -74,7 +74,7 @@ class _ThreadQuery:
     def eq(self, *a, **k): return self
     def maybe_single(self): return self
     def execute(self):
-        class R: data = {"id": "t1"}
+        class R: data = {"id": "t1", "buildings": ["acme"]}  # a chat with no building is refused
         return R()
 
 class _MessagesQuery:

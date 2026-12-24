@@ -184,10 +184,13 @@ test("Document in list", match is not None, f"doc_id={doc_id}")
 
 # 7. Create thread + chat with retrieval
 print("\n7. Chat with retrieval — ask about mitochondria")
+# A chat needs a building ticked before it takes a message: take the account's default one.
+_buildings = requests.get(f"{BASE_URL}/api/buildings", headers=auth_headers(token)).json()
+_default_building = next(b for b in _buildings if b.get("is_default"))["id"]
 thread_resp = requests.post(
     f"{BASE_URL}/api/threads",
     headers=auth_headers(token),
-    json={"title": "Module 2 E2E test"},
+    json={"title": "Module 2 E2E test", "buildings": [_default_building]},
 )
 test("Create thread returns 200", thread_resp.status_code == 200, thread_resp.text)
 thread_id = thread_resp.json().get("id") if thread_resp.status_code == 200 else None

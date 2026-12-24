@@ -61,3 +61,6 @@ frontend/test-results/
 # never committed: the cards carry sample values from the client's own data
 # (equipment codes, room and plant-room names) and this repository is public.
 backend/app/data/table_cards.json
+
+# How often each ranker was called this month (app/services/reranker.py)
+backend/.ranker_usage*

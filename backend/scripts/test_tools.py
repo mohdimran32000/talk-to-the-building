@@ -13,7 +13,7 @@ import requests
 from test_helpers import (
     BASE_URL, test, section, reset_counters, get_auth_token,
     auth_headers, track_file, cleanup_files, poll_document_status,
-    stream_sse, track_thread, cleanup_threads,
+    stream_sse, track_thread, cleanup_threads, thread_body,
 )
 
 
@@ -72,7 +72,7 @@ def run():
     test("Enable text_to_sql_enabled via settings", r.status_code == 200)
 
     # Create a thread and ask a quantitative question
-    r = requests.post(f"{BASE_URL}/api/threads", headers=headers, json={"title": "SQL test"})
+    r = requests.post(f"{BASE_URL}/api/threads", headers=headers, json=thread_body(token, "SQL test"))
     thread = r.json()
     thread_id = thread.get("id")
     if thread_id:

@@ -988,7 +988,7 @@ def run() -> tuple[int, int]:
         thread_resp = requests.post(
             f"{h.BASE_URL}/api/threads",
             headers=h.auth_headers(token_a),
-            json={"title": "Phase 4 SSE test"},
+            json=h.thread_body(token_a, "Phase 4 SSE test"),
             timeout=10,
         )
         if thread_resp.status_code != 200:

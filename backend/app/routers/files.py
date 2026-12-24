@@ -1,13 +1,17 @@
+import io
 import logging
 import os
 import threading
 from datetime import datetime, timezone
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, BackgroundTasks, Query
 from app.auth import get_current_user, get_supabase_client, get_user_profile
 from app.models.schemas import DocumentResponse, FilePatch
+from app.routers.buildings import DEFAULT_BUILDING, ensure_buildings
+from app.routers.threads import _checked_buildings
 from app.services.folder_service import normalize_path
-from app.services.ingestion import ingest_document, ingest_document_update
+from app.services.ingestion import _sanitize_table_name, ingest_document, ingest_document_update
 from app.services.record_manager import compute_file_hash, determine_action
 
 logger = logging.getLogger(__name__)
@@ -29,6 +33,70 @@ def _throttled_ingest(func, *args, **kwargs):
     finally:
         if acquired:
             _ingestion_semaphore.release()
+
+
+def _refuse_other_building(existing: dict, building: Optional[str]) -> None:
+    """A document is identified by (scope, owner, folder, name); the building is a label on it.
+    An upload that names a building and meets a stored document of the same identity under a
+    different one must not be skipped or overwritten as if it had gone where the caller asked:
+    answer 409. No building named = no opinion, so the stored document keeps its own."""
+    held = existing.get("building")
+    if building is not None and held is not None and held != building:
+        raise HTTPException(
+            status_code=409,
+            detail=(f"a file with this name already exists in this folder under building {held!r} - "
+                    "upload it to another folder, or delete the existing file first"),
+        )
+
+
+def _table_names(file_name: str, contents: bytes) -> list[str]:
+    """The SQL table names the ingestion will give this file: one for a CSV, one per sheet for an Excel
+    workbook, none for anything else. A workbook that cannot be opened has none here - the ingestion
+    reports that failure on the document."""
+    ext = os.path.splitext(file_name)[1].lower()
+    if ext == ".csv":
+        return [_sanitize_table_name(file_name)]
+    if ext not in (".xlsx", ".xlsm"):
+        return []
+    from openpyxl import load_workbook
+    try:
+        wb = load_workbook(io.BytesIO(contents), read_only=True)
+        try:
+            return [_sanitize_table_name(file_name, title) for title in wb.sheetnames]
+        finally:
+            wb.close()
+    except Exception as e:  # noqa: BLE001 - a broken upload must not turn into a server error here
+        logger.warning("could not list the sheets of %r (%s: %s)", file_name, type(e).__name__, e)
+        return []
+
+
+def _refuse_table_name_in_other_building(supabase, user_id: str, file_name: str, contents: bytes,
+                                         building: Optional[str]) -> None:
+    """A CSV or an Excel sheet becomes one SQL table named after it. Agent mode loads every ticked
+    building's tables into one database, so two buildings holding the same table name would break its
+    CREATE TABLE whenever both are ticked: a file with a table name this user already holds under
+    another building is refused with 409. No building named = the account's default building."""
+    holders = {}
+    for name in _table_names(file_name, contents):
+        rows = (supabase.table("structured_data").select("building")
+                .eq("user_id", user_id).eq("table_name", name).execute().data) or []
+        found = {r.get("building") for r in rows if r.get("building") is not None}
+        if found:
+            holders[name] = found
+    if not holders:
+        return
+    if building is None:
+        owned = ensure_buildings(supabase, user_id)
+        building = next((b["id"] for b in owned if b.get("is_default")), DEFAULT_BUILDING["id"])
+    for table, held in holders.items():
+        others = sorted(held - {building})
+        if not others:
+            continue
+        raise HTTPException(
+            status_code=409,
+            detail=(f"a table named {table!r} already exists under building {others[0]!r} - two buildings "
+                    "cannot hold tables of the same name; rename the file or delete the existing table first"),
+        )
 
 
 def _upload_to_storage(supabase, user_id: str, document_id: str, file_name: str,
@@ -66,6 +134,11 @@ async def upload_file(
     folder_path: str = Query("/", description="Canonical folder path"),
     scope: str = Query("user", pattern="^(user|global)$",
                        description="'user' (default) or 'global'; admin required for 'global'"),
+    building: Optional[str] = Query(
+        None,
+        description="Id of one of the caller's buildings. Omitted = the caller's default building "
+                    "(the database fills it in); required for scope='global'",
+    ),
     user_id: str = Depends(get_current_user),
 ):
     supabase = get_supabase_client()
@@ -84,6 +157,10 @@ async def upload_file(
         profile = get_user_profile(user_id)
         if not profile or not profile.get("is_admin"):
             raise HTTPException(status_code=403, detail="Admin required for global scope")
+        # A global document has no owning user, so the database has no default building to
+        # give it (migration 026 raises): say so here instead of failing in the insert.
+        if building is None:
+            raise HTTPException(status_code=422, detail="a global upload needs a building")
         # Migration 012 coupling CHECK: scope='global' requires user_id IS NULL.
         effective_user_id = None
         # Pitfall F: avoid 'None' in storage path; use 'global' segment so the
@@ -93,6 +170,12 @@ async def upload_file(
     else:
         effective_user_id = user_id
         storage_user_segment = user_id
+
+    # A building label must be one of the caller's own (the same check a chat's tick-boxes get);
+    # 422 on an unknown id. For scope='global' the caller is the admin.
+    if building is not None:
+        building = _checked_buildings(supabase, user_id, [building])[0]
+    _refuse_table_name_in_other_building(supabase, user_id, file_name, contents, building)
 
     # Record Manager: check for duplicates (Plan 03 extended dedup key).
     file_hash = compute_file_hash(contents)
@@ -104,10 +187,15 @@ async def upload_file(
     if record_action.action == "skip":
         doc = supabase.table("documents").select("*") \
             .eq("id", record_action.document_id).single().execute().data
+        _refuse_other_building(doc, building)
         doc["action"] = "skipped"
         return doc
 
     if record_action.action == "update":
+        if building is not None:
+            held = supabase.table("documents").select("building") \
+                .eq("id", record_action.document_id).single().execute().data
+            _refuse_other_building(held or {}, building)
         # HI-04: previously sent "now()" as a JSON string literal — PostgREST passes
         # this through as text and Postgres does not recognize the 'now()' literal
         # for timestamptz cast (only the special string 'now' without parens). Use
@@ -151,7 +239,7 @@ async def upload_file(
         return doc
 
     # action == "create": new document
-    doc = supabase.table("documents").insert({
+    new_row = {
         "user_id": effective_user_id,
         "scope": scope,                  # NEW (Phase 3 / FOLDER-07)
         "folder_path": folder_path,      # NEW (Phase 3 / FOLDER-07)
@@ -163,7 +251,11 @@ async def upload_file(
         # of the same bytes is correctly classified as 'skip' by determine_action,
         # without waiting for the background ingestion task to complete.
         "content_hash": file_hash,
-    }).execute().data[0]
+    }
+    if building is not None:
+        # Left out, the BEFORE INSERT trigger of migration 026 gives the owner's default building.
+        new_row["building"] = building
+    doc = supabase.table("documents").insert(new_row).execute().data[0]
 
     _upload_to_storage(
         supabase,

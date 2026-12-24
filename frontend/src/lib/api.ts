@@ -29,6 +29,20 @@ export interface Thread {
   title: string
   created_at: string
   updated_at: string
+  // Migration 026 - the building ids ticked for this chat; fixed by its first message
+  buildings: string[]
+}
+
+// ── Buildings ──
+
+export interface Building {
+  id: string
+  name: string
+  is_default: boolean
+}
+
+export async function getBuildings(): Promise<Building[]> {
+  return fetchApi('/api/buildings')
 }
 
 export interface Message {
@@ -134,10 +148,18 @@ export async function getThreads(): Promise<Thread[]> {
   return fetchApi('/api/threads')
 }
 
-export async function createThread(title?: string): Promise<Thread> {
+export async function createThread(title?: string, buildings?: string[]): Promise<Thread> {
   return fetchApi('/api/threads', {
     method: 'POST',
-    body: JSON.stringify({ title: title || null }),
+    body: JSON.stringify({ title: title || null, buildings: buildings ?? [] }),
+  })
+}
+
+// 409 once the chat has a message; 422 for an id the account does not own.
+export async function setThreadBuildings(id: string, buildings: string[]): Promise<Thread> {
+  return fetchApi(`/api/threads/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ buildings }),
   })
 }
 
@@ -165,6 +187,8 @@ export interface Document {
   // Phase 3 / FOLDER-07 — folder-path + scope on every document row
   folder_path: string
   scope: 'user' | 'global'
+  // Migration 026 — the building the document belongs to
+  building?: string | null
   // Plan 06-01 / D-03 — backend mirrors content_markdown_status onto DocumentResponse
   content_markdown_status?: 'ready' | 'pending' | 'failed' | 'requires_user_reupload' | null
   created_at: string
@@ -237,11 +261,14 @@ export async function uploadFile(
   file: File,
   folder_path: string = '/',
   scope: 'user' | 'global' = 'user',
+  building?: string,   // a building id from GET /api/buildings; omitted = the account's default building (required when scope is 'global')
 ): Promise<Document> {
   const token = await getToken()
   const formData = new FormData()
   formData.append('file', file)
-  const qs = new URLSearchParams({ folder_path, scope }).toString()
+  const params: Record<string, string> = { folder_path, scope }
+  if (building !== undefined) params.building = building
+  const qs = new URLSearchParams(params).toString()
   const res = await fetch(`/api/files/upload?${qs}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}` },     // NO Content-Type — let browser set multipart boundary

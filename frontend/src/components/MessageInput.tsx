@@ -6,15 +6,18 @@ interface MessageInputProps {
   onStop?: () => void
   disabled: boolean
   isStreaming?: boolean
+  // Why Send is blocked right now (e.g. no building ticked). Shown under the box;
+  // the text box itself stays usable so a message can be typed first.
+  blockedHint?: string
 }
 
-export default function MessageInput({ onSend, onStop, disabled, isStreaming }: MessageInputProps) {
+export default function MessageInput({ onSend, onStop, disabled, isStreaming, blockedHint }: MessageInputProps) {
   const [content, setContent] = useState('')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   const handleSend = () => {
     const trimmed = content.trim()
-    if (!trimmed || disabled) return
+    if (!trimmed || disabled || blockedHint) return
     onSend(trimmed)
     setContent('')
     // Reset textarea height
@@ -58,11 +61,16 @@ export default function MessageInput({ onSend, onStop, disabled, isStreaming }: 
             Stop
           </Button>
         ) : (
-          <Button onClick={handleSend} disabled={disabled || !content.trim()}>
+          <Button onClick={handleSend} disabled={disabled || !!blockedHint || !content.trim()}>
             Send
           </Button>
         )}
       </div>
+      {blockedHint && (
+        <p className="mt-1.5 px-1 text-xs text-muted-foreground" data-testid="send-hint" role="status">
+          {blockedHint}
+        </p>
+      )}
     </div>
   )
 }

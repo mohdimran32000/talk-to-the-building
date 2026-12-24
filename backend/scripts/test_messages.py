@@ -13,7 +13,7 @@ def run():
     headers_a = h.auth_headers(token_a)
 
     # Create a thread for testing
-    r = requests.post(f"{h.BASE_URL}/api/threads", headers=headers_a, json={"title": "Messages Test"})
+    r = requests.post(f"{h.BASE_URL}/api/threads", headers=headers_a, json=h.thread_body(token_a, "Messages Test"))
     thread_id = r.json().get("id") if r.status_code == 200 else None
 
     try:

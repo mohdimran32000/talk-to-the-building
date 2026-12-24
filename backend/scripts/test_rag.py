@@ -45,7 +45,7 @@ def run():
 
         # Chat with retrieval
         h.section("RAG - Retrieval")
-        r = requests.post(f"{h.BASE_URL}/api/threads", headers=headers, json={"title": "RAG Test"})
+        r = requests.post(f"{h.BASE_URL}/api/threads", headers=headers, json=h.thread_body(token, "RAG Test"))
         thread_id = r.json().get("id") if r.status_code == 200 else None
 
         if thread_id:
@@ -82,7 +82,7 @@ def run():
             # Thread isolation — conversation history is per-thread (not retrieval)
             # A new thread should not know what was discussed in the previous thread
             h.section("RAG - Thread Isolation (Chat History)")
-            r = requests.post(f"{h.BASE_URL}/api/threads", headers=headers, json={"title": "Isolation Test"})
+            r = requests.post(f"{h.BASE_URL}/api/threads", headers=headers, json=h.thread_body(token, "Isolation Test"))
             thread2_id = r.json().get("id") if r.status_code == 200 else None
             if thread2_id:
                 # Ask about something unrelated — the model should NOT reference capybara questions
@@ -108,7 +108,7 @@ def run():
             requests.delete(f"{h.BASE_URL}/api/files/{doc_id}", headers=headers)
             doc_id = None
 
-        test_thread_r = requests.post(f"{h.BASE_URL}/api/threads", headers=headers, json={"title": "No Docs Test"})
+        test_thread_r = requests.post(f"{h.BASE_URL}/api/threads", headers=headers, json=h.thread_body(token, "No Docs Test"))
         test_thread_id = test_thread_r.json().get("id") if test_thread_r.status_code == 200 else thread_id
         if test_thread_id:
             result4 = h.stream_sse(token, test_thread_id, "What is 2+2?")

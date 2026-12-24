@@ -135,6 +135,34 @@ def auth_headers(token):
     return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
 
+_default_building_cache = {}  # token -> default building id
+
+
+def default_building(token):
+    """The id of this account's default building, as GET /api/buildings lists it.
+
+    A chat needs a building ticked before it takes a message, and an upload that names none goes
+    to this one - so the scripts ask the server instead of assuming an id."""
+    if token not in _default_building_cache:
+        r = requests.get(f"{BASE_URL}/api/buildings", headers=auth_headers(token))
+        r.raise_for_status()
+        rows = r.json()
+        chosen = next((b for b in rows if b.get("is_default")), rows[0] if rows else None)
+        if chosen is None:
+            raise RuntimeError("GET /api/buildings returned no building for this account")
+        _default_building_cache[token] = chosen["id"]
+    return _default_building_cache[token]
+
+
+def thread_body(token, title=None):
+    """JSON body for POST /api/threads: a chat with the account's default building ticked, so a
+    message can be sent in it (a chat with no building is refused with 400)."""
+    body = {"buildings": [default_building(token)]}
+    if title is not None:
+        body["title"] = title
+    return body
+
+
 def stream_sse(token, thread_id, content, timeout=60):
     """Send a message and collect streamed response tokens."""
     resp = requests.post(

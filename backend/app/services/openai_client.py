@@ -910,6 +910,50 @@ def _sanitize_keyword_query(q: str, semantics: str = "and") -> str:
     return q
 
 
+# The fewest rows a search asks the database for; it keeps the best `count` of them. Asked for few,
+# Postgres answers through the approximate vector index: that finds about 40 nearest passages of ALL
+# users and buildings and only then drops the ones not asked for, so a search for 32 came back with
+# 17, 9 or none - on the first five calls of every fresh connection (it re-plans after five), which is
+# most of the searches when one person asks now and then. Asked for 200 it reads the passages exactly.
+SEARCH_ROWS_MIN = 200
+
+
+def search_rows(query, query_embedding, user_id, supabase_client, count, metadata_filter=None,
+                folder_path=None, scope=None, buildings=None, at_least=SEARCH_ROWS_MIN) -> List[dict]:
+    """The `count` best rows for a query that is already embedded, before any ranking: hybrid
+    (vector + keyword RRF), or vector-only when hybrid search is switched off. The database is asked
+    for `at_least` rows (see SEARCH_ROWS_MIN)."""
+    from app.services.settings import get_hybrid_search_enabled
+    asked = max(count, at_least)
+    narrow = {
+        "metadata_filter": json.dumps(metadata_filter) if metadata_filter else None,
+        # SEARCH-02: forward optional narrowing args (NULL = no narrowing).
+        "match_folder_path": folder_path,
+        "match_scope": scope,
+        "match_buildings": buildings,
+    }
+    if not get_hybrid_search_enabled():
+        return (supabase_client.rpc("match_document_chunks_with_filters", {
+            "query_embedding": query_embedding, "match_user_id": user_id, "match_count": asked,
+            **narrow}).execute().data or [])[:count]
+
+    def _hybrid_call(query_text):
+        return supabase_client.rpc("match_document_chunks_hybrid", {
+            "query_embedding": query_embedding, "query_text": query_text, "match_user_id": user_id,
+            "match_count": asked, **narrow}).execute().data or []
+
+    # Keyword ladder: AND-semantics first (precise). Full-sentence queries
+    # often AND-match almost nothing, so when the precise pass under-fills,
+    # top it up with OR-semantics results (any term, ranked by ts_rank_cd) —
+    # AND hits keep their positions, OR hits fill the remaining slots.
+    rows = _hybrid_call(_sanitize_keyword_query(query))
+    if len(rows) < count:
+        seen_ids = {r["id"] for r in rows}
+        rows += [r for r in _hybrid_call(_sanitize_keyword_query(query, semantics="or"))
+                 if r["id"] not in seen_ids]
+    return rows[:count]
+
+
 def retrieve_chunks(
     query: str,
     user_id: str,
@@ -918,6 +962,7 @@ def retrieve_chunks(
     metadata_filter: Optional[dict] = None,
     folder_path: Optional[str] = None,
     scope: Optional[str] = None,
+    buildings: Optional[List[str]] = None,
 ) -> List[dict]:
     """Embed query and search via hybrid (vector + keyword RRF) or vector-only RPC.
     Returns list of dicts with keys: content, document_id, file_name.
@@ -926,52 +971,22 @@ def retrieve_chunks(
     Migration 020's `match_folder_path` and `match_scope` RPC params. Both default
     to None — Migration 020's NULL defaults preserve Phase 1/2/3 behavior bit-for-bit
     when omitted.
+
+    `buildings` (building ids) goes to Migration 026's `match_buildings` on both RPCs;
+    None (NULL) searches every building, as before.
     """
     from app.services.ingestion import TASK_TYPE_QUERY, embed_text
     from app.services.settings import get_hybrid_search_enabled, get_reranking_enabled
 
     # RETRIEVAL_QUERY, not the DOCUMENT default: this is the asking side of the pair.
-    # Must stay matched with how the corpus was embedded (ingestion.TASK_TYPE_DOCUMENT).
+    # Must stay matched with how the corpus was embedded (ingestion._embedding_input).
     query_embedding = embed_text(query, TASK_TYPE_QUERY)
     hybrid = get_hybrid_search_enabled()
     reranking = get_reranking_enabled()
 
-    if hybrid:
-        fetch_count = top_k * 4 if reranking else top_k
-
-        def _hybrid_call(query_text):
-            return supabase_client.rpc("match_document_chunks_hybrid", {
-                "query_embedding": query_embedding,
-                "query_text": query_text,
-                "match_user_id": user_id,
-                "match_count": fetch_count,
-                "metadata_filter": json.dumps(metadata_filter) if metadata_filter else None,
-                # SEARCH-02: forward optional narrowing args (NULL = no narrowing).
-                "match_folder_path": folder_path,
-                "match_scope": scope,
-            }).execute().data or []
-
-        # Keyword ladder: AND-semantics first (precise). Full-sentence queries
-        # often AND-match almost nothing, so when the precise pass under-fills,
-        # top it up with OR-semantics results (any term, ranked by ts_rank_cd) —
-        # AND hits keep their positions, OR hits fill the remaining slots.
-        rows = _hybrid_call(_sanitize_keyword_query(query))
-        if len(rows) < fetch_count:
-            seen_ids = {r["id"] for r in rows}
-            rows += [r for r in _hybrid_call(_sanitize_keyword_query(query, semantics="or"))
-                     if r["id"] not in seen_ids]
-            rows = rows[:fetch_count]
-    else:
-        result = supabase_client.rpc("match_document_chunks_with_filters", {
-            "query_embedding": query_embedding,
-            "match_user_id": user_id,
-            "match_count": top_k,
-            "metadata_filter": json.dumps(metadata_filter) if metadata_filter else None,
-            # SEARCH-02: forward optional narrowing args (NULL = no narrowing).
-            "match_folder_path": folder_path,
-            "match_scope": scope,
-        }).execute()
-        rows = result.data or []
+    rows = search_rows(query, query_embedding, user_id, supabase_client,
+                       top_k * 4 if hybrid and reranking else top_k, metadata_filter=metadata_filter,
+                       folder_path=folder_path, scope=scope, buildings=buildings)
 
     # Fetch document names for source attribution
     doc_ids = list(set(row["document_id"] for row in rows))
@@ -1793,6 +1808,17 @@ def _run_plan_first(client, model, contents, system_base_text: str, answer_temp:
     yield ("plan_first_answer", final_answer or composed)
 
 
+def _covers_every_building(supabase_client, user_id, buildings) -> bool:
+    """True when `buildings` holds every building this user has, so there is nothing to narrow. A list
+    that cannot be read counts as False: refusing is safe, answering from the wrong building is not."""
+    try:
+        rows = supabase_client.table("buildings").select("id").eq("user_id", user_id).execute().data or []
+    except Exception as e:  # noqa: BLE001 - any failure means "not known", which is a refusal
+        logger.warning("the user's buildings could not be read (%s: %s)", type(e).__name__, e)
+        return False
+    return bool(rows) and {r["id"] for r in rows} <= set(buildings)
+
+
 @traceable(name="gemini_chat", run_type="llm")
 def stream_response(
     messages: List[dict],
@@ -1803,6 +1829,7 @@ def stream_response(
     has_structured_data: bool = False,
     structured_tables: Optional[List[dict]] = None,
     manual_metadata_filter: Optional[dict] = None,
+    buildings: Optional[List[str]] = None,
 ) -> Generator[tuple[str, str], None, None]:
     """
     Stream a Gemini chat completion with tool calling for document search.
@@ -1819,16 +1846,26 @@ def stream_response(
     # four read-only tools answer the whole question instead of the pipeline below - see
     # agent_mode.py. If its model cannot be built from this configuration (no key, no SDK), the
     # pipeline below answers and a warning says why; any other error is not swallowed.
+    # The pipeline below does not narrow by building. So whenever it would answer - agent mode off, or
+    # on but unable to start - a chat limited to some of the user's buildings gets one ("error", reason)
+    # event instead of an answer read from every building.
     from app.services import agent_mode
+    why = "agent mode is off (AGENT_MODE)"
     if agent_mode.agent_mode_enabled() and supabase_client and user_id:
         try:
             adapter = agent_mode.adapter_from_env()
         except (ValueError, ImportError) as e:
+            why = f"the agent model cannot start: {e}"
             logger.warning("agent mode is on but cannot start (%s) - answering with the classic pipeline. "
                            "Set the agent model's key, or AGENT_MODE=0 to use the classic pipeline on purpose.", e)
         else:
-            yield from agent_mode.stream_agent(messages, user_id, supabase_client, adapter=adapter)
+            yield from agent_mode.stream_agent(messages, user_id, supabase_client, adapter=adapter,
+                                               buildings=buildings)
             return
+    if buildings is not None and not _covers_every_building(supabase_client, user_id, buildings):
+        logger.warning("refusing a chat limited to some buildings: %s", why)
+        yield ("error", f"building filtering needs agent mode; {why}")
+        return
 
     # Claude path (task W9-A1): LLM_PROVIDER_ANSWER=anthropic sends each of the four
     # answer prompts below to Claude instead - same system text, same conversation

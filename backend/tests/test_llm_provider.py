@@ -90,21 +90,21 @@ check('an unknown role name is "gemini" (never raises)',
 
 print("\n2. get_anthropic_model / get_anthropic_api_key")
 _clear_env()
-check("get_anthropic_model('sql') defaults to claude-sonnet-5-5",
-      llm_provider.get_anthropic_model("sql") == "claude-sonnet-5-5")
-check("get_anthropic_model('answer') defaults to claude-sonnet-5-5",
-      llm_provider.get_anthropic_model("answer") == "claude-sonnet-5-5")
-check("DEFAULT_ANTHROPIC_MODEL is exactly claude-sonnet-5-5 (the brief's literal default)",
-      llm_provider.DEFAULT_ANTHROPIC_MODEL == "claude-sonnet-5-5")
+check("get_anthropic_model('sql') defaults to claude-sonnet-5-6",
+      llm_provider.get_anthropic_model("sql") == "claude-sonnet-5-6")
+check("get_anthropic_model('answer') defaults to claude-sonnet-5-6",
+      llm_provider.get_anthropic_model("answer") == "claude-sonnet-5-6")
+check("DEFAULT_ANTHROPIC_MODEL is exactly claude-sonnet-5-6 (the brief's literal default)",
+      llm_provider.DEFAULT_ANTHROPIC_MODEL == "claude-sonnet-5-6")
 
 os.environ["ANTHROPIC_MODEL_SQL"] = "claude-haiku-5-5"
 check("ANTHROPIC_MODEL_SQL overrides the sql role's model",
       llm_provider.get_anthropic_model("sql") == "claude-haiku-5-5")
 check("...and leaves the answer role's model at the default (independent)",
-      llm_provider.get_anthropic_model("answer") == "claude-sonnet-5-5")
+      llm_provider.get_anthropic_model("answer") == "claude-sonnet-5-6")
 os.environ["ANTHROPIC_MODEL_SQL"] = "   "
 check("a blank/whitespace-only override falls back to the default, never sends an empty id",
-      llm_provider.get_anthropic_model("sql") == "claude-sonnet-5-5")
+      llm_provider.get_anthropic_model("sql") == "claude-sonnet-5-6")
 _clear_env()
 
 check("get_anthropic_api_key() is None when ANTHROPIC_API_KEY is unset",
@@ -304,7 +304,7 @@ check("the prompt is sent as a single user message (no system turn - matches "
       "sql_tool.py's contents=prompt, no system_instruction)",
       call["messages"] == [{"role": "user", "content": "THE PROMPT"}], call)
 check("system is not set for the sql role", call["system"] is None, call)
-check("model defaults to DEFAULT_ANTHROPIC_MODEL", call["model"] == "claude-sonnet-5-5", call)
+check("model defaults to DEFAULT_ANTHROPIC_MODEL", call["model"] == "claude-sonnet-5-6", call)
 check("max_tokens is at least Gemini's 2048 output budget (equal, by default)",
       call["max_tokens"] == 2048, call)
 check('"temperature" is never sent (see the module docstring - the installed SDK has no '
@@ -361,7 +361,7 @@ scall = fake_msgs6.stream_calls[0]
 check("system_text reaches `system` verbatim", scall["system"] == "SYSTEM PROMPT TEXT", scall)
 check("contents converted through gemini_contents_to_claude_messages",
       scall["messages"] == [{"role": "user", "content": "what is the total load?"}], scall)
-check("model defaults to DEFAULT_ANTHROPIC_MODEL", scall["model"] == "claude-sonnet-5-5")
+check("model defaults to DEFAULT_ANTHROPIC_MODEL", scall["model"] == "claude-sonnet-5-6")
 check("max_tokens defaults to the streaming budget (64000)", scall["max_tokens"] == 64000)
 check('"temperature" is never sent, same reasoning as generate_sql_text',
       "temperature" not in scall)
@@ -465,7 +465,7 @@ try:
 finally:
     llm_provider._record_usage = original_record_usage
 check("generate_sql_text calls _record_usage with (name, role, model)",
-      captured == [{"name": "sql_generate", "role": "sql", "model": "claude-sonnet-5-5"}],
+      captured == [{"name": "sql_generate", "role": "sql", "model": "claude-sonnet-5-6"}],
       captured)
 
 # record_anthropic_usage itself (llm_usage.py): never raises, with or without a traced
@@ -473,7 +473,7 @@ check("generate_sql_text calls _record_usage with (name, role, model)",
 from app.services.llm_usage import record_anthropic_usage  # noqa: E402
 
 try:
-    record_anthropic_usage("sql_generate", "claude-sonnet-5-5",
+    record_anthropic_usage("sql_generate", "claude-sonnet-5-6",
                            _FakeMessage([_FakeBlock("text", "x")]),
                            intended_temperature=0)
     check("record_anthropic_usage does not raise outside a traced run "
@@ -495,7 +495,7 @@ import langsmith.run_helpers as _rh  # noqa: E402
 _orig_get_current_run_tree = _rh.get_current_run_tree
 _rh.get_current_run_tree = lambda: (_ for _ in ()).throw(RuntimeError("langsmith boom"))
 try:
-    record_anthropic_usage("sql_generate", "claude-sonnet-5-5",
+    record_anthropic_usage("sql_generate", "claude-sonnet-5-6",
                            _FakeMessage([_FakeBlock("text", "x")]))
     check("a LangSmith-layer failure is swallowed, never raised", True)
 except Exception as e:  # noqa: BLE001
@@ -524,14 +524,14 @@ check("LLM_PROVIDER_TOOLS tolerates surrounding whitespace and case",
       llm_provider.get_llm_provider("tools") == "anthropic")
 _clear_env()
 
-check("get_anthropic_model('tools') defaults to claude-sonnet-5-5",
-      llm_provider.get_anthropic_model("tools") == "claude-sonnet-5-5")
+check("get_anthropic_model('tools') defaults to claude-sonnet-5-6",
+      llm_provider.get_anthropic_model("tools") == "claude-sonnet-5-6")
 os.environ["ANTHROPIC_MODEL_TOOLS"] = "claude-opus-5-5"
 check("ANTHROPIC_MODEL_TOOLS overrides the tools role's model",
       llm_provider.get_anthropic_model("tools") == "claude-opus-5-5")
 check("...and leaves the sql/answer roles' models at the default (independent)",
-      llm_provider.get_anthropic_model("sql") == "claude-sonnet-5-5"
-      and llm_provider.get_anthropic_model("answer") == "claude-sonnet-5-5")
+      llm_provider.get_anthropic_model("sql") == "claude-sonnet-5-6"
+      and llm_provider.get_anthropic_model("answer") == "claude-sonnet-5-6")
 _clear_env()
 
 check('_intended_temperature("tools") is 0 (Gemini pins temperature=0 on chat_tool_loop too, '
@@ -677,7 +677,7 @@ check("tool names match the function declarations, in order",
 check("the LAST tool carries the cache_control breakpoint",
       tc_call["tools"][-1].get("cache_control") == {"type": "ephemeral"})
 check("the FIRST tool does not", "cache_control" not in tc_call["tools"][0])
-check("model defaults to DEFAULT_ANTHROPIC_MODEL", tc_call["model"] == "claude-sonnet-5-5")
+check("model defaults to DEFAULT_ANTHROPIC_MODEL", tc_call["model"] == "claude-sonnet-5-6")
 check("max_tokens defaults to TOOL_CHOICE_MAX_OUTPUT_TOKENS",
       tc_call["max_tokens"] == llm_provider.TOOL_CHOICE_MAX_OUTPUT_TOKENS)
 check('"temperature" is never sent (Gemini pins 0 for this call; the installed SDK has no '
@@ -762,7 +762,7 @@ finally:
     llm_provider._record_usage = _orig_record_usage_11
 check("generate_tool_choice calls _record_usage with role='tools'",
       captured_usage == [{"name": "chat_tool_loop", "role": "tools",
-                          "model": "claude-sonnet-5-5"}], captured_usage)
+                          "model": "claude-sonnet-5-6"}], captured_usage)
 
 # Cache tokens flow into the SAME usage dict every role's recording already uses (requirement 4).
 from app.services.llm_usage import _usage_dict_anthropic  # noqa: E402
@@ -801,7 +801,7 @@ check("contents converted through gemini_contents_to_claude_messages",
 check("no tools/tool_choice is sent (this is an answer-writing call, not the tool-choice turn)",
       a_call["tools"] is None and a_call["tool_choice"] is None)
 check("model defaults to DEFAULT_ANTHROPIC_MODEL (role='answer', same as stream_answer_text)",
-      a_call["model"] == "claude-sonnet-5-5")
+      a_call["model"] == "claude-sonnet-5-6")
 check("max_tokens defaults to ANSWER_MAX_TOKENS, the same constant stream_answer_text uses",
       a_call["max_tokens"] == llm_provider.ANSWER_MAX_TOKENS)
 check('"temperature" is never sent', "temperature" not in a_call)

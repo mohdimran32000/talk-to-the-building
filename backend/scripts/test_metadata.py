@@ -130,7 +130,7 @@ def run():
         r4 = requests.post(
             f"{h.BASE_URL}/api/threads",
             headers=h.auth_headers(token_a),
-            json={"title": "metadata-test"},
+            json=h.thread_body(token_a, "metadata-test"),
         )
         thread_id = None
         if r4.status_code == 200:
@@ -173,7 +173,7 @@ def run():
             r_t = requests.post(
                 f"{h.BASE_URL}/api/threads",
                 headers=h.auth_headers(token_a),
-                json={"title": "autofilter-test"},
+                json=h.thread_body(token_a, "autofilter-test"),
             )
             if r_t.status_code == 200:
                 thread_id = r_t.json()["id"]

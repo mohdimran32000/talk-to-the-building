@@ -90,7 +90,7 @@ def run():
 
         # --- Hybrid Retrieval ---
         h.section("Hybrid - Retrieval")
-        r = requests.post(f"{h.BASE_URL}/api/threads", headers=headers, json={"title": "Hybrid Test"})
+        r = requests.post(f"{h.BASE_URL}/api/threads", headers=headers, json=h.thread_body(user_token, "Hybrid Test"))
         thread_id = r.json().get("id") if r.status_code == 200 else None
         if thread_id:
             h.track_thread(thread_id)

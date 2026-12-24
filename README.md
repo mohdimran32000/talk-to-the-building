@@ -24,11 +24,11 @@ Built entirely by collaborating with Claude Code — no hand-written code. Start
 - [Docling](https://github.com/docling-project/docling) parsing — layout-aware, OCR, 30+ formats (PDF, DOCX, PPTX, XLSX, images…)
 - Record Manager deduplication: identical file → skip, changed file → re-ingest, new file → create
 - CSV/XLSX rows also land in a `structured_data` table for SQL querying (smart header detection, typed columns)
-- Chunking → `gemini-embedding-001` embeddings (1536 dims, migration 022) → pgvector
+- Chunking → `gemini-embedding-2` embeddings (1536 dims, migration 022) → pgvector
 
 **Retrieval**
 - Hybrid search: vector (pgvector) + keyword (tsvector) fused with Reciprocal Rank Fusion
-- Optional reranking: Gemini (LLM-as-judge) or Cohere Rerank API
+- Optional reranking: Cohere Rerank, Gemini Decision or Gemini (LLM-as-judge), with a fallback and a monthly limit per ranker
 - Metadata filtering — manual via UI filter bar, or agentic (the LLM picks filters itself)
 - Table routing for text-to-SQL: a deterministic scorer picks the two or three structured
   tables a question needs, so the SQL prompt carries those schemas instead of every table's
@@ -83,18 +83,19 @@ search and reranker above) and `read_document` - and decides for itself where to
 tool calls or 180 seconds. This path has no table router, no SQL loop and no answer-rule blocks:
 what the model needs to know about the data lives in the data (table cards, manifests).
 
-- **Default model:** Claude Sonnet 5.5 (`ANTHROPIC_API_KEY`). `AGENT_MODEL` picks another:
+- **Default model:** Claude Sonnet 5.6 (`ANTHROPIC_API_KEY`). `AGENT_MODEL` picks another:
   `anthropic:<id>`, `gemini:<id>` or `openrouter:<id>` (OpenRouter requests refuse low-precision
   and data-retaining hosts). `AGENT_MAX_STEPS` and `AGENT_TIME_BUDGET_S` change the limits.
 - **No key:** if the agent model cannot be built (no key, no SDK), the app logs a warning and
-  answers with the classic pipeline.
+  answers with the classic pipeline - except in a chat limited to some of your buildings, which gets
+  an error instead, because the classic pipeline cannot narrow by building.
 
 Measured on 100 hard questions about one building (20 + 50 + 30, the last 30 written after agent
 mode was built), one run per model, every miss checked by hand, 2026-11-07 to 2026-11-09:
 
 | Agent-mode model | Score /100 | Cost / question | Time / question |
 |---|---|---|---|
-| Claude Sonnet 5.5 + Cohere rerank (default) | **97** | ~$0.07 | ~39 s |
+| Claude Sonnet 5.5 + Cohere rerank (the default until 5.6) | **97** | ~$0.07 | ~39 s |
 | Claude Sonnet 5.5, no rerank | 95 | ~$0.07 | ~30 s |
 | Gemini 3.8 Flash | 94 | ~$0.10 | ~94 s |
 | Claude Opus 5.5, low effort | 93 | ~$0.07 | ~30 s |
@@ -112,11 +113,28 @@ facts and are kept privately with that corpus.
 
 On the first 20 questions with Sonnet 5.5 + Cohere, the same answers came back faster: 33.0 → 15.8 s per question on average, with the first step on screen after about 2.6 s. That is one run each, scored by hand as 19/20 before and after. The answer text itself still arrives at the end of the turn, because Claude Sonnet 5.5 holds a turn's text until it knows no tool call follows.
 
+**Several buildings, better search (v1.6).** Documents and tables carry a building, and each chat has
+tick boxes for the buildings it may use, fixed after the first message. Document search was rebuilt:
+- One embedding and one ranking call per search, however many buildings are ticked, or a look over every folder at once.
+- Passages are shown to the model whole (up to 6,000 characters). They were cut at 1,500, which hid the fact the search had found.
+- Embeddings moved to `gemini-embedding-2`, with the file's name in front of each passage. On 510 questions with a known
+  passage, it was among the first 32 for 483, against 434 before.
+- `RERANK_PROVIDER`, `RERANK_FALLBACK`, `RERANK_COHERE_MODEL` and `RERANK_MONTHLY_LIMITS` choose the ranker, its stand-in,
+  and how many calls a month each may take.
+- Tables are read in parts and slow or dropped database reads are tried again; a failed query's reply lists the real columns.
+
+On 12 hard questions across two buildings, checked by hand: 10 right before the new search, 12 after, at about $0.32 and 70 s each
+(20 ordinary questions: about $0.09 and 23 s). One run each.
+
+**Upgrading from v1.5:** stop the app, run migration 026, then `python scripts/reembed_all.py`. Vectors of the two embedding
+models cannot be mixed: without that step searches return nonsense and no error.
+
 ### Turning it off: `AGENT_MODE=0`
 
 `AGENT_MODE=0` (or `false`, `off`, `no`) brings back the classic pipeline exactly as it was in
 v1.4 - tool choice, table router, SQL verifying loop and answer rules, with the v1.4 switches
-(`PLAN_FIRST`, `LLM_PROVIDER_*`). What you gain and lose:
+(`PLAN_FIRST`, `LLM_PROVIDER_*`). It cannot narrow by building, so a chat limited to some of your
+buildings gets an error instead of an answer. What you gain and lose:
 
 | | Agent mode (default) | Classic pipeline (`AGENT_MODE=0`) |
 |---|---|---|
@@ -143,7 +161,7 @@ the classic pipeline on a Flash-Lite model.
 | Frontend | React, TypeScript, Vite, Tailwind v4, shadcn/ui |
 | Backend | Python, FastAPI, SSE (sse-starlette) |
 | Database | Supabase — Postgres, pgvector, Auth, Storage, RLS |
-| LLM | Agent mode: Claude Sonnet 5.5 via the `anthropic` SDK (default; `AGENT_MODEL` picks another). Classic pipeline: Google Gemini via native `google-genai` SDK (model configurable in admin settings) |
+| LLM | Agent mode: Claude Sonnet 5.6 via the `anthropic` SDK (default; `AGENT_MODEL` picks another). Classic pipeline: Google Gemini via native `google-genai` SDK (model configurable in admin settings) |
 | Doc parsing | Docling (layout analysis + OCR, GPU-accelerated) |
 | Text-to-SQL | DuckDB (in-memory) |
 | Web search | Tavily |
@@ -239,6 +257,7 @@ Built in public, checkpoint by checkpoint — each tag is a working snapshot you
 | `v1.4` | Measured on hard questions - the router finds a row by the identifier printed on it (SQL recall 72 % -> 88 % at top 3), a stable tool menu, plan-first answers (`PLAN_FIRST=1`), a Claude provider path (`LLM_PROVIDER_*`) and a guard against filters on places the question never named; every new behaviour behind a switch, off by default |
 | `v1.5` | Agent mode on by default - one model (Claude Sonnet 5.5) with an index and four read-only tools answers each question: 97/100 on 100 hard questions, against 88 for the best classic-pipeline configuration, at about a third of its cost per question. `AGENT_MODE=0` returns the classic pipeline; it also answers, with a warning, when the agent model's key is missing. See [Agent mode](#agent-mode-default-since-v15) |
 | `v1.5.1` | Agent mode, faster: a turn's tool calls run at the same time, tool progress streams to the chat, and tables load into DuckDB in batches and stay loaded between questions until the data changes - 33.0 -> 15.8 s per question on 20 hard questions, same answers (19/20 by hand before and after) |
+| `v1.6` | Several buildings in one app, chosen per chat; document search rebuilt (whole passages, `gemini-embedding-2`, a choice of rankers with limits); Claude Sonnet 5.6; steadier database reads and clearer query errors. Needs migration 026 and a re-embed, see [Agent mode](#agent-mode-default-since-v15) |
 
 ## Docs
 

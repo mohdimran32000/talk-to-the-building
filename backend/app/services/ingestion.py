@@ -13,22 +13,24 @@ import time
 from typing import List, Optional, Tuple
 
 from google import genai
+from google.genai import types
 
 from app.services import retrieval_flags
 from app.services.record_manager import compute_chunk_hash, compute_file_hash
 
 logger = logging.getLogger(__name__)
-EMBEDDING_MODEL = "models/gemini-embedding-001"
+# Vectors of two models cannot be compared: changing this means re-embedding every stored passage
+# (scripts/reembed_all.py) at the same moment, or searches return nonsense without any error.
+EMBEDDING_MODEL = "models/gemini-embedding-2"
 # 1536, not 768 (migration 022). The old 768 cited an ivfflat limit that migration 021
 # removed when it moved the index to HNSW. Not 3072 (the model's native size) because
 # pgvector's HNSW index tops out at 2000 dims — above that every search degrades to a
 # full sequential scan.
 EMBEDDING_DIMS = 1536
 
-# Gemini embeds a question and a document differently when told which is which.
-# Without this, a query's nearest neighbour is often another QUESTION rather than the
-# passage that answers it. Both sides must stay consistent — changing either one
-# requires re-embedding the corpus.
+# A question and a passage are embedded differently, so that a question's nearest neighbour is the
+# passage that answers it and not another question. gemini-embedding-2 has no setting for this: the
+# text itself says which it is (see _embedding_input). Both sides must stay as the corpus was made.
 TASK_TYPE_DOCUMENT = "RETRIEVAL_DOCUMENT"
 TASK_TYPE_QUERY = "RETRIEVAL_QUERY"
 _client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
@@ -615,22 +617,29 @@ def _embed_with_retry(func, *args, max_retries: int = 5, **kwargs):
             time.sleep(wait)
 
 
-def embed_text(text: str, task_type: str = TASK_TYPE_DOCUMENT, title: str | None = None) -> List[float]:
-    """Embed one string. Defaults to DOCUMENT — callers embedding a user's question
-    must pass TASK_TYPE_QUERY.
+def embedding_title(file_name: str | None) -> str | None:
+    """The title a file's passages are embedded with: its name without the ending, spaces for
+    underscores. A table's rows seldom say what the table is; its file name does."""
+    return (file_name or "").rsplit(".", 1)[0].replace("_", " ").strip() or None
 
-    `title` is Gemini's per-document identity hint (gemini-embedding-001, docs say
-    it improves retrieval quality). It is only valid for RETRIEVAL_DOCUMENT, so it
-    is silently dropped for any other task_type instead of being sent and risking
-    an API-side rejection or no-op. Omitted (None) reproduces today's request
-    exactly — this is what keeps chunk_identity's flag-off path byte-identical."""
-    config = {"output_dimensionality": EMBEDDING_DIMS, "task_type": task_type}
-    if title and task_type == TASK_TYPE_DOCUMENT:
-        config["title"] = title
+
+def _embedding_input(text: str, task_type: str, title: str | None) -> types.Content:
+    """One text, written the way gemini-embedding-2 is trained to read it. As a Content of its own:
+    a list of plain strings would be joined into ONE vector."""
+    if task_type == TASK_TYPE_QUERY:
+        written = f"task: search result | query: {text}"
+    else:
+        written = f"title: {title or 'none'} | text: {text}"
+    return types.Content(parts=[types.Part(text=written)])
+
+
+def embed_text(text: str, task_type: str = TASK_TYPE_DOCUMENT, title: str | None = None) -> List[float]:
+    """Embed one string. Defaults to DOCUMENT - callers embedding a user's question
+    must pass TASK_TYPE_QUERY (a question has no title, so `title` is ignored there)."""
     response = _embed_with_retry(
         _client.models.embed_content,
-        model=EMBEDDING_MODEL, contents=text,
-        config=config,
+        model=EMBEDDING_MODEL, contents=[_embedding_input(text, task_type, title)],
+        config={"output_dimensionality": EMBEDDING_DIMS},
     )
     return response.embeddings[0].values
 
@@ -655,25 +664,22 @@ def _split_by_token_budget(texts: List[str], max_tokens: int = 18000, max_items:
 
 
 def embed_batch(texts: List[str], batch_size: int = 50, title: str | None = None) -> List[List[float]]:
-    """Embed a batch of DOCUMENT-side texts. `title` (optional) is passed to Gemini
-    once per batch call, which is correct as long as every text in one embed_batch()
-    call belongs to the same source document — true for every current caller
-    (ingest_document / ingest_document_update process one file at a time).
-    Omitted by default, so existing callers (reembed_all.py etc.) are unaffected."""
+    """Embed a batch of DOCUMENT-side texts of one file; `title` (see embedding_title) goes with each."""
     if not texts:
         return []
     all_embeddings = []
-    batches = _split_by_token_budget(texts, max_tokens=18000, max_items=batch_size)
+    # 11,000 by the 4-characters-a-token estimate is about 18,000 real tokens of table text.
+    batches = _split_by_token_budget(texts, max_tokens=11000, max_items=batch_size)
     for idx, batch in enumerate(batches):
         try:
-            config = {"output_dimensionality": EMBEDDING_DIMS, "task_type": TASK_TYPE_DOCUMENT}
-            if title:
-                config["title"] = title
             response = _embed_with_retry(
                 _client.models.embed_content,
-                model=EMBEDDING_MODEL, contents=batch,
-                config=config,
+                model=EMBEDDING_MODEL,
+                contents=[_embedding_input(t, TASK_TYPE_DOCUMENT, title) for t in batch],
+                config={"output_dimensionality": EMBEDDING_DIMS},
             )
+            if len(response.embeddings) != len(batch):
+                raise ValueError(f"{len(response.embeddings)} vectors for {len(batch)} passages")
             all_embeddings.extend([e.values for e in response.embeddings])
         except Exception:
             # Fallback: embed one at a time for this batch
@@ -841,12 +847,11 @@ def _embed_and_build_chunk_rows(
     Shared by ingest_document and ingest_document_update so the two ingest
     paths cannot diverge (both must apply chunk_identity identically).
 
-    Flag OFF: reproduces pre-chunk_identity behaviour byte-for-byte — same
-    `content`, same embed_content config (no `title`), no identity columns
-    populated. This is the guard the flag-off test asserts.
+    Flag OFF: the stored `content` is the raw chunk and no identity columns are
+    populated; only the vector knows the file's name (embedding_title).
     """
     if not retrieval_flags.flag("chunk_identity"):
-        embeddings = embed_batch(chunks)
+        embeddings = embed_batch(chunks, title=embedding_title(file_name))
         return [
             {
                 "document_id": document_id,

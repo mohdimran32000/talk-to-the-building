@@ -5,6 +5,11 @@ from typing import List, Optional
 
 class ThreadCreate(BaseModel):
     title: Optional[str] = None
+    buildings: List[str] = []
+
+
+class ThreadPatch(BaseModel):
+    buildings: List[str]
 
 
 class ThreadResponse(BaseModel):
@@ -13,6 +18,14 @@ class ThreadResponse(BaseModel):
     title: str
     created_at: datetime
     updated_at: datetime
+    # Defaults to empty so a database that does not have migration 026 yet still answers.
+    buildings: List[str] = []
+
+
+class BuildingResponse(BaseModel):
+    id: str
+    name: str
+    is_default: bool
 
 
 class MessageCreate(BaseModel):
@@ -42,6 +55,7 @@ class DocumentResponse(BaseModel):
     content_markdown_status: Optional[str] = None  # 'ready' | 'pending' | 'failed' | 'requires_user_reupload' (Migration 014; D-03)
     folder_path: str = "/"              # NEW (Phase 3 / FOLDER-07) — default preserves existing-row response shape
     scope: str = "user"                 # NEW (Phase 3 / FOLDER-07) — default preserves existing-row response shape
+    building: Optional[str] = None      # Migration 026 — which building the document belongs to; None on a database without it
     action: Optional[str] = None  # "created" | "skipped" | "updated" (only on upload response)
     created_at: datetime
     updated_at: datetime

@@ -10,6 +10,8 @@ from app.services.openai_client import stream_response
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/threads/{thread_id}/messages", tags=["messages"])
 
+NO_BUILDING = "no building chosen - tick a building for this chat"
+
 
 @router.get("", response_model=list[MessageResponse])
 async def get_messages(thread_id: str, user_id: str = Depends(get_current_user)):
@@ -31,6 +33,12 @@ async def send_message(
     thread = supabase.table("threads").select("*").eq("id", thread_id).eq("user_id", user_id).maybe_single().execute()
     if not thread.data:
         raise HTTPException(status_code=404, detail="Thread not found")
+
+    # A chat answers from the buildings it has ticked, so one with none is refused here - before
+    # the question is stored: a stored message would lock the chat's (empty) set for good.
+    buildings = list(thread.data.get("buildings") or [])
+    if not buildings:
+        raise HTTPException(status_code=400, detail=NO_BUILDING)
 
     supabase.table("messages").insert({
         "thread_id": thread_id,
@@ -100,6 +108,7 @@ async def send_message(
                 has_structured_data=has_structured_data,
                 structured_tables=structured_tables,
                 manual_metadata_filter=body.metadata_filter,
+                buildings=buildings,
             ):
                 if event_type == "token":
                     full_response += data
@@ -217,6 +226,12 @@ async def send_message(
                     })
                 elif event_type == "done":
                     yield json.dumps({"type": "done"})
+                elif event_type == "error":
+                    # stream_response refused to answer (e.g. a chat with buildings and no agent
+                    # model): show why, end the stream, store nothing.
+                    yield json.dumps({"type": "error", "content": data})
+                    yield json.dumps({"type": "done"})
+                    return
         except Exception as e:
             logger.error(f"Stream error for thread {thread_id}: {e}", exc_info=True)
             yield json.dumps({"type": "error", "content": str(e)})

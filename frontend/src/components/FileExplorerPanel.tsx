@@ -11,7 +11,14 @@ import {
   useSensors,
   type DragEndEvent,
 } from '@dnd-kit/core'
-import { moveDocument, type UploadedFile, type MetadataFieldDefinition } from '@/lib/api'
+import { moveDocument, type Building, type UploadedFile, type MetadataFieldDefinition } from '@/lib/api'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { RootSection } from './explorer/RootSection'
 import { Breadcrumbs } from './explorer/Breadcrumbs'
 import { CrossScopeMoveDialog } from './explorer/CrossScopeMoveDialog'
@@ -28,13 +35,18 @@ interface FileExplorerPanelProps {
   // trigger a folder refetch the instant each upload settles (resolved or
   // rejected) — including the skipped/updated paths which don't change
   // files.length.
-  onUpload: (file: File, folder_path: string, scope: 'user' | 'global') => Promise<UploadedFile | null>
+  // The building is ALWAYS passed: an upload that omitted it would, for a file that is
+  // already in the corpus, silently keep the building the file had.
+  onUpload: (file: File, folder_path: string, scope: 'user' | 'global', building: string) => Promise<UploadedFile | null>
   onDelete: (fileId: string) => void
   onRename?: (fileId: string, newName: string) => void
   // LOCKED signature (Phase 6 checker WARNING #3): fourth optional arg propagates content_markdown_status
   onStatusUpdate: (documentId: string, status: string, errorMessage?: string, contentMarkdownStatus?: string) => void
   // metadataSchema is forwarded as documentation for downstream wiring (Plan 06-09 may render in DocumentRow detail).
   metadataSchema?: MetadataFieldDefinition[] | null
+  // The account's buildings and the ids ticked for the chat on screen: an upload goes to a ticked one.
+  buildings: Building[]
+  selectedBuildings: string[]
 }
 
 export default function FileExplorerPanel({
@@ -44,6 +56,8 @@ export default function FileExplorerPanel({
   onRename,
   onStatusUpdate,
   metadataSchema: _metadataSchema,
+  buildings,
+  selectedBuildings,
 }: FileExplorerPanelProps) {
   const { isAdmin, user } = useAuth()
   const inputRef = useRef<HTMLInputElement>(null)
@@ -158,6 +172,14 @@ export default function FileExplorerPanel({
   }
   const [ghostUploads, setGhostUploads] = useState<GhostUpload[]>([])
 
+  // Several buildings ticked: the files wait here until the user says which building they are for.
+  const tickedBuildings = buildings.filter((b) => selectedBuildings.includes(b.id))
+  const [pendingUpload, setPendingUpload] = useState<{
+    files: File[]
+    targetPath: string
+    targetScope: 'user' | 'global'
+  } | null>(null)
+
   // Shared upload sink — used by both the file-picker (multi-select via `multiple`)
   // and native OS drag-and-drop on folder rows. Applies the UI-11 non-admin
   // downgrade to ('user', '/') once for the batch, opens the target in
@@ -171,6 +193,23 @@ export default function FileExplorerPanel({
     const list = Array.from(files)
     if (list.length === 0) return
 
+    if (tickedBuildings.length === 0) {
+      toast.warning('tick a building')
+      return
+    }
+    if (tickedBuildings.length === 1) {
+      startUpload(list, targetPath, targetScope, tickedBuildings[0].id)
+      return
+    }
+    setPendingUpload({ files: list, targetPath, targetScope })
+  }
+
+  const startUpload = (
+    list: File[],
+    targetPath: string,
+    targetScope: 'user' | 'global',
+    building: string,
+  ) => {
     const safeScope = targetScope === 'global' && !isAdmin ? 'user' : targetScope
     const safePath = safeScope === targetScope ? targetPath : '/'
 
@@ -204,7 +243,7 @@ export default function FileExplorerPanel({
 
     list.forEach((f, i) => {
       const ghostId = newGhosts[i].tempId
-      onUpload(f, safePath, safeScope).finally(() => {
+      onUpload(f, safePath, safeScope, building).finally(() => {
         setGhostUploads((prev) => prev.filter((g) => g.tempId !== ghostId))
         // Bump on every settle (resolved/rejected/skipped/updated). The
         // length-watching effect previously missed skipped+updated paths
@@ -245,10 +284,20 @@ export default function FileExplorerPanel({
             size="sm"
             variant="outline"
             onClick={() => inputRef.current?.click()}
-            title={`Upload into ${selectedFolder.scope === 'global' ? 'Shared' : 'My Files'} ${selectedFolder.path}`}
+            disabled={tickedBuildings.length === 0}
+            title={
+              tickedBuildings.length === 0
+                ? 'tick a building'
+                : `Upload into ${selectedFolder.scope === 'global' ? 'Shared' : 'My Files'} ${selectedFolder.path}`
+            }
           >
             <Upload className="w-3.5 h-3.5 mr-1" /> Upload
           </Button>
+          {tickedBuildings.length === 0 && (
+            <span className="text-[10px] text-muted-foreground" data-testid="upload-hint">
+              tick a building
+            </span>
+          )}
         </div>
       </div>
       {ghostUploads.length > 0 && (
@@ -302,6 +351,34 @@ export default function FileExplorerPanel({
           />
         </div>
       </DndContext>
+      <Dialog open={pendingUpload !== null} onOpenChange={(o) => { if (!o) setPendingUpload(null) }}>
+        <DialogContent data-testid="upload-building-dialog">
+          <DialogHeader>
+            <DialogTitle>Which building is this file for?</DialogTitle>
+            <DialogDescription>
+              {pendingUpload && pendingUpload.files.length > 1
+                ? `${pendingUpload.files.length} files - they all go to the building you pick.`
+                : pendingUpload?.files[0]?.name}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-2">
+            {tickedBuildings.map((b) => (
+              <Button
+                key={b.id}
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  const p = pendingUpload
+                  setPendingUpload(null)
+                  if (p) startUpload(p.files, p.targetPath, p.targetScope, b.id)
+                }}
+              >
+                {b.name}
+              </Button>
+            ))}
+          </div>
+        </DialogContent>
+      </Dialog>
       {crossScopePending && (
         <CrossScopeMoveDialog
           open={true}

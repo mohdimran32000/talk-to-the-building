@@ -36,6 +36,16 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), os.pardir))
 import test_helpers as h
 from app.services.folder_service import normalize_path
 
+# Migration 026: every document carries a building label. A user-scope insert that names none gets
+# its owner's default building from a BEFORE INSERT trigger; a global document has no owner to
+# take a default from, so the trigger raises - every global insert below must name one.
+# On the global inserts meant to succeed user_id is NULL, so the (user_id, building) foreign key
+# does not apply to them. Assertion 33 sets user_id on purpose and assertion 32 (scope='user',
+# user_id NULL, so the trigger has no default to give) names a building too: both must be refused
+# by the scope/user_id coupling CHECK - which Postgres checks before the foreign key - and not by
+# NOT NULL on building.
+GLOBAL_DOC_BUILDING = "default"
+
 # Tracking lists for cleanup. Each list holds tuples of (id, client_for_cleanup).
 # CLAUDE.md: tests must NEVER delete all user data — only tracked resources.
 _tracked_documents = []   # list[(doc_id, sb_client)]
@@ -178,14 +188,14 @@ def run():
 
         # 32. INSERT (scope='user', user_id=NULL) → fails coupling CHECK
         raised, msg = _raises(lambda: _try_insert(sb_a, "documents", {
-            "user_id": None, "scope": "user", "folder_path": "/",
+            "user_id": None, "scope": "user", "folder_path": "/", "building": GLOBAL_DOC_BUILDING,
             "file_name": f"t-{uuid.uuid4()}.txt", "file_size": 1, "mime_type": "text/plain", "status": "ready"
         }))
         h.test("INSERT (scope='user', user_id=NULL) rejected by coupling CHECK", raised, msg[:120])
 
         # 33. INSERT (scope='global', user_id=<uuid>) → fails coupling CHECK
         raised, msg = _raises(lambda: _try_insert(sb_admin, "documents", {
-            "user_id": u_admin, "scope": "global", "folder_path": "/",
+            "user_id": u_admin, "scope": "global", "folder_path": "/", "building": GLOBAL_DOC_BUILDING,
             "file_name": f"t-{uuid.uuid4()}.txt", "file_size": 1, "mime_type": "text/plain", "status": "ready"
         }))
         h.test("INSERT (scope='global', user_id=<uuid>) rejected by coupling CHECK", raised, msg[:120])
@@ -227,7 +237,7 @@ def run():
 
         # 3. Admin INSERT (scope='global', user_id=NULL) → succeeds; both A and B see it
         r = sb_admin.table("documents").insert({
-            "user_id": None, "scope": "global", "folder_path": "/",
+            "user_id": None, "scope": "global", "folder_path": "/", "building": GLOBAL_DOC_BUILDING,
             "file_name": f"global-{uuid.uuid4()}.txt", "file_size": 1, "mime_type": "text/plain", "status": "ready"
         }).execute()
         g_doc_id = r.data[0]["id"] if r.data else None
@@ -242,7 +252,7 @@ def run():
 
         # 4. A INSERT (scope='global', ...) → fails (no policy grants)
         raised, msg = _raises(lambda: sb_a.table("documents").insert({
-            "user_id": None, "scope": "global", "folder_path": "/",
+            "user_id": None, "scope": "global", "folder_path": "/", "building": GLOBAL_DOC_BUILDING,
             "file_name": f"a-leak-{uuid.uuid4()}.txt", "file_size": 1, "mime_type": "text/plain", "status": "ready"
         }).execute())
         h.test("A INSERT scope='global' rejected by RLS (no policy grants)", raised, msg[:120])
@@ -377,7 +387,7 @@ def run():
 
         # 14. Admin UPDATE global doc SET scope='user' → raises check_violation
         r = sb_admin.table("documents").insert({
-            "user_id": None, "scope": "global", "folder_path": "/",
+            "user_id": None, "scope": "global", "folder_path": "/", "building": GLOBAL_DOC_BUILDING,
             "file_name": f"g-flip-{uuid.uuid4()}.txt", "file_size": 1, "mime_type": "text/plain", "status": "ready"
         }).execute()
         g_flip_id = r.data[0]["id"] if r.data else None

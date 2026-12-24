@@ -1,5 +1,6 @@
-import sys, types
+import os, sys, tempfile, types
 from pathlib import Path
+os.environ["RERANK_USAGE_FILE"] = str(Path(tempfile.mkdtemp()) / "usage.json")  # never the real monthly count
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 FAILS = []

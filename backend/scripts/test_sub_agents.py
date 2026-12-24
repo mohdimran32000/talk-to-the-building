@@ -14,7 +14,7 @@ import requests
 from test_helpers import (
     BASE_URL, test, section, reset_counters, get_auth_token,
     auth_headers, track_file, cleanup_files, poll_document_status,
-    track_thread, cleanup_threads,
+    track_thread, cleanup_threads, thread_body,
 )
 
 
@@ -92,7 +92,7 @@ def run():
     # ── Test 1: analyze_document SSE events ──
     section("Sub-Agent SSE Events")
 
-    r = requests.post(f"{BASE_URL}/api/threads", headers=headers, json={"title": "Sub-agent test"})
+    r = requests.post(f"{BASE_URL}/api/threads", headers=headers, json=thread_body(token, "Sub-agent test"))
     thread = r.json()
     thread_id = thread.get("id")
     if thread_id:
@@ -161,7 +161,7 @@ def run():
     # ── Test 3: Regular search unaffected ──
     section("Regular Search Regression")
 
-    r = requests.post(f"{BASE_URL}/api/threads", headers=headers, json={"title": "Regular search test"})
+    r = requests.post(f"{BASE_URL}/api/threads", headers=headers, json=thread_body(token, "Regular search test"))
     thread2 = r.json()
     thread2_id = thread2.get("id")
     if thread2_id:
@@ -190,7 +190,7 @@ def run():
     # ── Test 4: Document not found graceful ──
     section("Document Not Found Graceful")
 
-    r = requests.post(f"{BASE_URL}/api/threads", headers=headers, json={"title": "Not found test"})
+    r = requests.post(f"{BASE_URL}/api/threads", headers=headers, json=thread_body(token, "Not found test"))
     thread3 = r.json()
     thread3_id = thread3.get("id")
     if thread3_id:

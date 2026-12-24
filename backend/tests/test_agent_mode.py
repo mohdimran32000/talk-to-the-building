@@ -75,11 +75,11 @@ for value, want in ((None, True), ("", True), ("1", True), (" 1 ", True), ("true
     check(f"AGENT_MODE={value!r} -> {want}", am.agent_mode_enabled() is want)
 os.environ.pop("AGENT_MODE", None)
 
-print("1b. the measured defaults: 16 tool calls, 180 seconds, Claude Sonnet 5.5")
+print("1b. the measured defaults: 16 tool calls, 180 seconds, Claude Sonnet 5.6")
 check("DEFAULT_MAX_STEPS is 16", am.DEFAULT_MAX_STEPS == 16, am.DEFAULT_MAX_STEPS)
 check("DEFAULT_TIME_BUDGET_S is 180", am.DEFAULT_TIME_BUDGET_S == 180.0, am.DEFAULT_TIME_BUDGET_S)
-check("DEFAULT_AGENT_MODEL is anthropic:claude-sonnet-5-5",
-      getattr(am, "DEFAULT_AGENT_MODEL", None) == "anthropic:claude-sonnet-5-5")
+check("DEFAULT_AGENT_MODEL is anthropic:claude-sonnet-5-6",
+      getattr(am, "DEFAULT_AGENT_MODEL", None) == "anthropic:claude-sonnet-5-6")
 
 # ---------------------------------------------------------------------------
 print("2. the index: one line per table, documents grouped by folder")
@@ -128,7 +128,7 @@ r = c_slow.run_sql("SELECT count(*) FROM range(100000000) a, range(100000000) b"
 check("a runaway query times out and returns text", r.startswith("SQL ERROR") and "timeout" in r.lower(), r)
 long_notes = [{"table_name": "acme_n", "columns": ["v"], "row_count": 1, "rows": [{"v": "y" * 5000}]}]
 r = ctx(tables=long_notes, cards=[]).run_sql("SELECT v FROM acme_n")
-check("a long cell is cut", len(r) < 1500, len(r))
+check("a very long cell is cut, and the cut is announced", len(r) < 4_500 and "cut at 4000 characters" in r, len(r))
 
 # ---------------------------------------------------------------------------
 print("4. describe_table")
@@ -147,14 +147,14 @@ seen = {}
 
 def fake_retrieve(query, user_id, supabase_client, top_k=5, **kw):
     seen.update(query=query, user_id=user_id, top_k=top_k)
-    return [{"file_name": "pumps_manual.md", "content": "Pump P-01 is serviced yearly. " * 200}]
+    return [{"file_name": "pumps_manual.md", "content": "Pump P-01 is serviced yearly. " * 400}]
 
 
 c_docs = ctx(retrieve=fake_retrieve)
 r = c_docs.search_docs("service interval")
-check("search passes the query, the user and top_k=8",
-      seen == {"query": "service interval", "user_id": "u1", "top_k": 8}, seen)
-check("each excerpt names its document and is cut", "pumps_manual.md" in r and len(r) < 3000, len(r))
+check("search passes the query, the user and top_k=12",
+      seen == {"query": "service interval", "user_id": "u1", "top_k": 12}, seen)
+check("each excerpt names its document and is cut", "pumps_manual.md" in r and len(r) < am.EXCERPT_CAP + 100, len(r))
 check("no hits says so", "no excerpts" in ctx(retrieve=lambda *a, **k: []).search_docs("x").lower())
 
 read_seen = {}
@@ -476,11 +476,11 @@ r1 = SimpleNamespace(content=[think, SimpleNamespace(type="text", text="Checking
 r2 = SimpleNamespace(content=[SimpleNamespace(type="text", text="Six pumps.")], stop_reason="end_turn",
                      usage=SimpleNamespace(input_tokens=50, output_tokens=20, cache_read_input_tokens=5000,
                                            cache_creation_input_tokens=0))
-ca = am.AnthropicAdapter("claude-sonnet-5-5", SimpleNamespace(messages=_FakeMessages([r1, r2])))
+ca = am.AnthropicAdapter("claude-sonnet-5-6", SimpleNamespace(messages=_FakeMessages([r1, r2])))
 ca.start("SYS", [{"role": "user", "content": "q"}])
 t = ca.step(allow_tools=True)
 kw = claude_calls[0]
-check("the model id is sent", kw["model"] == "claude-sonnet-5-5")
+check("the model id is sent", kw["model"] == "claude-sonnet-5-6")
 check("the system prompt is a cached block",
       kw["system"] == [{"type": "text", "text": "SYS", "cache_control": {"type": "ephemeral"}}], kw["system"])
 check("the growing conversation is cached too", kw.get("cache_control") == {"type": "ephemeral"})
@@ -488,12 +488,12 @@ check("all four tools are offered with their schemas",
       sorted(x["name"] for x in kw["tools"]) == ["describe_table", "read_document", "run_sql", "search_docs"]
       and all(x["input_schema"]["type"] == "object" for x in kw["tools"]), kw["tools"])
 check("tools are free to call", kw["tool_choice"] == {"type": "auto"})
-check("no sampling parameter is sent (Sonnet 5.5 rejects non-default ones)",
+check("no sampling parameter is sent (Sonnet rejects non-default ones)",
       not ({"temperature", "top_p", "top_k"} & set(kw)), sorted(kw))
 check("a tool call is parsed", t.tool_calls == [am.ToolCall("tu1", "run_sql", {"query": "SELECT 1"})], t)
 check("the text beside a tool call is kept", t.text == "Checking.", repr(t.text))
-# 200 + 1000 + 4000 input; $2 in, $10 out, $0.20 cache read, $2.50 cache write per million
-want = (200 * 2.00 + 100 * 10.00 + 1000 * 0.20 + 4000 * 2.50) / 1e6
+# 200 + 1000 + 4000 input; $2 in, $10 out, $0.10 cache read, $2.50 cache write per million
+want = (200 * 2.00 + 100 * 10.00 + 1000 * 0.10 + 4000 * 2.50) / 1e6
 check("usage counts every input token and prices the cache",
       t.usage["input"] == 5200 and t.usage["output"] == 100 and t.usage["cached"] == 1000
       and abs(t.usage["cost"] - want) < 1e-12 and t.usage["provider"] == "anthropic", t.usage)
@@ -506,6 +506,10 @@ check("the results go back as tool_result blocks in one user turn",
       msgs[2] == {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "n\n1"}]}, msgs[2])
 check("finishing sets tool_choice none", claude_calls[1]["tool_choice"] == {"type": "none"})
 check("the final text comes back", t2.text == "Six pumps." and t2.tool_calls == [])
+check("Sonnet 5.5 stays selectable, at the same prices",
+      am.ANTHROPIC_PRICES.get("claude-sonnet-5-5") == (2.00, 10.00, 0.10, 2.50) == am.ANTHROPIC_PRICES.get("claude-sonnet-5-6"),
+      am.ANTHROPIC_PRICES)
+check("thinking is left to the model (Sonnet 5.6 rejects turning it off)", "thinking" not in claude_calls[0])
 check("a model without a known price refuses rather than guess",
       _raises(lambda: am.AnthropicAdapter("claude-unknown-9", SimpleNamespace(messages=None))))
 check("no effort is sent unless one is asked for (the model's default applies)",
@@ -572,14 +576,14 @@ events = [SimpleNamespace(type="message_start"), SimpleNamespace(type="text", te
           SimpleNamespace(type="content_block_delta"), SimpleNamespace(type="text", text="pumps.")]
 claude_calls.clear()
 sm = _StreamingMessages([], [_FakeStream(events, final)])
-sa = am.AnthropicAdapter("claude-sonnet-5-5", SimpleNamespace(messages=sm))
+sa = am.AnthropicAdapter("claude-sonnet-5-6", SimpleNamespace(messages=sm))
 sa.start("SYS", [{"role": "user", "content": "q"}])
 got = []
 st = sa.step(allow_tools=True, on_text=got.append)
 check("with on_text the stream is used, not create", len(sm.stream_kw) == 1 and claude_calls == [], (sm.stream_kw, claude_calls))
 skw = sm.stream_kw[0]
 check("the streamed request is the same request (model, cached system, tools, cache, tool choice)",
-      skw["model"] == "claude-sonnet-5-5" and skw["system"][0]["cache_control"] == {"type": "ephemeral"}
+      skw["model"] == "claude-sonnet-5-6" and skw["system"][0]["cache_control"] == {"type": "ephemeral"}
       and len(skw["tools"]) == 4 and skw.get("cache_control") == {"type": "ephemeral"}
       and skw["tool_choice"] == {"type": "auto"}, sorted(skw))
 check("text deltas reach on_text as they come", got == ["Six ", "pumps."], got)
@@ -618,8 +622,8 @@ for unset in (None, "  "):
         a = am.adapter_from_env(anthropic_client=SimpleNamespace(messages=None))
     except Exception as e:  # noqa: BLE001 - reported as the failure
         a = e
-    check(f"AGENT_MODEL={unset!r} -> Claude Sonnet 5.5",
-          isinstance(a, am.AnthropicAdapter) and a.model == "claude-sonnet-5-5", a)
+    check(f"AGENT_MODEL={unset!r} -> Claude Sonnet 5.6",
+          isinstance(a, am.AnthropicAdapter) and a.model == "claude-sonnet-5-6", a)
 os.environ["AGENT_MODEL"] = "nonsense"
 try:
     am.adapter_from_env()
@@ -706,10 +710,12 @@ WIDE = {"table_name": "acme_wide", "columns": [f"c{i}" for i in range(60)], "row
         "rows": [{f"c{i}": (str(r * i) if i % 3 else f"t{r}-{i}") for i in range(60)} for r in range(700)]}
 
 
-def dump(con, name):
+def dump(con, name, columns):
+    """The table's own columns. The *_as_printed companions are test_agent_values_shown.py's subject."""
     cols = con.execute("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = ? "
                        "ORDER BY ordinal_position", [name]).fetchall()
-    return cols, con.execute(f'SELECT * FROM "{name}"').fetchall()
+    listed = ", ".join(f'"{c}"' for c in columns)
+    return [c for c in cols if c[0] in columns], con.execute(f'SELECT {listed} FROM "{name}"').fetchall()
 
 
 for t in (ODD, WIDE, TABLES[0]):
@@ -720,7 +726,7 @@ for t in (ODD, WIDE, TABLES[0]):
     ref.executemany(f'INSERT INTO "{t["table_name"]}" VALUES ({", ".join("?" * len(t["columns"]))})', vals)
     new = ctx(tables=[t], cards=[])._connection()
     check(f"{t['table_name']}: the chunked load holds exactly what the row-by-row load held",
-          dump(new, t["table_name"]) == dump(ref, t["table_name"]))
+          dump(new, t["table_name"], t["columns"]) == dump(ref, t["table_name"], t["columns"]))
 
 
 class _FakeQuery:

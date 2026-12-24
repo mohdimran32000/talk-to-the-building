@@ -6,9 +6,12 @@ import MessageList from '@/components/MessageList'
 import MessageInput from '@/components/MessageInput'
 import FileExplorerPanel from '@/components/FileExplorerPanel'
 import MetadataFilterBar from '@/components/MetadataFilterBar'
+import BuildingPicker from '@/components/BuildingPicker'
 import {
   getThreads,
   createThread,
+  setThreadBuildings,
+  getBuildings,
   deleteThread,
   getMessages,
   sendMessage,
@@ -17,6 +20,7 @@ import {
   deleteFile,
   getSettings,
   type Thread,
+  type Building,
   type Message,
   type UploadedFile,
   type MetadataFieldDefinition,
@@ -24,6 +28,34 @@ import {
   type ToolCallEntry,
 } from '@/lib/api'
 import type { ToolStep } from '@/components/ToolActivity'
+
+// The last building choice, kept in this browser so a new chat starts from it.
+const LAST_BUILDINGS_KEY = 'lastBuildings'
+
+function readLastBuildings(): string[] {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(LAST_BUILDINGS_KEY) ?? '[]')
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function saveLastBuildings(ids: string[]) {
+  try {
+    window.localStorage.setItem(LAST_BUILDINGS_KEY, JSON.stringify(ids))
+  } catch {
+    // localStorage disabled - the choice just is not remembered
+  }
+}
+
+// What a new chat starts with: the only building if there is just one, else the last choice
+// with any id that no longer exists dropped.
+function startingBuildings(all: Building[]): string[] {
+  if (all.length === 1) return [all[0].id]
+  const last = readLastBuildings()
+  return all.filter((b) => last.includes(b.id)).map((b) => b.id)
+}
 
 export default function Chat() {
   const { signOut } = useAuth()
@@ -34,6 +66,13 @@ export default function Chat() {
   const [isStreaming, setIsStreaming] = useState(false)
   const [loadingThreads, setLoadingThreads] = useState(true)
   const [files, setFiles] = useState<UploadedFile[]>([])
+  const [buildings, setBuildings] = useState<Building[]>([])
+  const [buildingsLoaded, setBuildingsLoaded] = useState(false)
+  // The tick boxes of a chat that does not exist yet. Once a thread is open, its own
+  // `buildings` are shown instead, so switching threads can never carry a selection over.
+  const [draftBuildings, setDraftBuildings] = useState<string[]>([])
+  // Which thread `messages` belongs to: until it matches the open thread the boxes stay locked.
+  const [messagesThreadId, setMessagesThreadId] = useState<string | null>(null)
   // Note: only the setter is consumed today; underscore-prefixed to satisfy
   // noUnusedLocals (pre-existing issue surfaced by the full build).
   const [_isUploading, setIsUploading] = useState(false)
@@ -52,6 +91,16 @@ export default function Chat() {
   // outstanding setTimeouts; users navigating away while uploads were
   // processing leaked network requests after the component unmounted.
   const reloadTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const activeThreadIdRef = useRef<string | null>(null)
+  const buildingsRequestRef = useRef(0)
+  // Building PATCHes still in flight, and whether the first message's chat is being created:
+  // while either is true, Send and the tick boxes wait, so a question can never leave with a
+  // building set the server has not stored yet.
+  const [buildingsSaving, setBuildingsSaving] = useState(0)
+  const [creatingThread, setCreatingThread] = useState(false)
+  // The chat the answer on its way belongs to. The sidebar stays clickable meanwhile, so another
+  // chat (perhaps of another building) can be open: it must not show this answer.
+  const [streamingThreadId, setStreamingThreadId] = useState<string | null>(null)
 
   const loadFiles = useCallback(async () => {
     try {
@@ -71,14 +120,27 @@ export default function Chat() {
     }
   }, [])
 
+  const loadBuildings = useCallback(async () => {
+    try {
+      const data = await getBuildings()
+      setBuildings(data)
+      setDraftBuildings(startingBuildings(data))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to load buildings')
+    } finally {
+      setBuildingsLoaded(true)
+    }
+  }, [])
+
   const handleUploadFile = async (
     file: File,
     folder_path: string = '/',
     scope: 'user' | 'global' = 'user',
+    building: string,
   ): Promise<UploadedFile | null> => {
     setIsUploading(true)
     try {
-      const uploaded = await uploadFile(file, folder_path, scope)
+      const uploaded = await uploadFile(file, folder_path, scope, building)
 
       if (uploaded.action === 'skipped') {
         toast.info('File already uploaded with identical content — skipped')
@@ -168,28 +230,73 @@ export default function Chat() {
     loadThreads()
     loadFiles()
     loadSettings()
-  }, [loadThreads, loadFiles, loadSettings])
+    loadBuildings()
+  }, [loadThreads, loadFiles, loadSettings, loadBuildings])
 
   const loadMessages = useCallback(async (threadId: string) => {
     try {
       const data = await getMessages(threadId)
+      // an answer for a thread that is no longer open must not replace the open one's messages
+      if (activeThreadIdRef.current !== threadId) return
       setMessages(data)
+      setMessagesThreadId(threadId)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to load messages')
     }
   }, [])
 
   useEffect(() => {
+    activeThreadIdRef.current = activeThreadId
     if (activeThreadId) {
       loadMessages(activeThreadId)
     } else {
       setMessages([])
+      setMessagesThreadId(null)
     }
   }, [activeThreadId, loadMessages])
 
+  const activeThread = threads.find((t) => t.id === activeThreadId) ?? null
+  // The open thread's own buildings, else the draft for the chat that is about to start.
+  const selectedBuildings: string[] = activeThreadId
+    ? (activeThread?.buildings ?? [])
+    : draftBuildings
+  // A chat's buildings are fixed by its first message. Until the open thread's messages
+  // have arrived we cannot tell whether it has one, so the boxes stay locked meanwhile.
+  const locked =
+    messages.length > 0 || isStreaming || (activeThreadId !== null && messagesThreadId !== activeThreadId)
+
+  const handleBuildingsChange = async (next: string[]) => {
+    if (!activeThreadId) {
+      setDraftBuildings(next)
+      saveLastBuildings(next)
+      return
+    }
+    // A thread with no message yet: store the choice on the thread itself.
+    const threadId = activeThreadId
+    const request = ++buildingsRequestRef.current
+    setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, buildings: next } : t)))
+    setBuildingsSaving((n) => n + 1)
+    try {
+      const updated = await setThreadBuildings(threadId, next)
+      if (request === buildingsRequestRef.current) {
+        setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, buildings: updated.buildings } : t)))
+      }
+      saveLastBuildings(updated.buildings)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to set buildings')
+      if (request === buildingsRequestRef.current) {
+        // show what the server holds (e.g. a 409: the chat got a message meanwhile)
+        loadThreads()
+        loadMessages(threadId)
+      }
+    } finally {
+      setBuildingsSaving((n) => n - 1)
+    }
+  }
+
   const handleNewThread = async () => {
     try {
-      const thread = await createThread()
+      const thread = await createThread(undefined, startingBuildings(buildings))
       setThreads((prev) => [thread, ...prev])
       setActiveThreadId(thread.id)
     } catch (err) {
@@ -204,6 +311,7 @@ export default function Chat() {
       if (activeThreadId === id) {
         setActiveThreadId(null)
         setMessages([])
+        setDraftBuildings(startingBuildings(buildings))
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to delete thread')
@@ -213,17 +321,27 @@ export default function Chat() {
   const handleSendMessage = async (content: string) => {
     let threadId = activeThreadId
 
+    if (selectedBuildings.length === 0) {
+      toast.error('tick a building')
+      return
+    }
+    if (buildingsSaving > 0 || creatingThread) return
+
     // Auto-create thread if none selected
     if (!threadId) {
+      setCreatingThread(true)
       try {
         const title = content.length > 40 ? content.slice(0, 40) + '...' : content
-        const thread = await createThread(title)
+        const thread = await createThread(title, selectedBuildings)
+        saveLastBuildings(selectedBuildings)
         setThreads((prev) => [thread, ...prev])
         setActiveThreadId(thread.id)
         threadId = thread.id
       } catch (err) {
         toast.error(err instanceof Error ? err.message : 'Failed to create thread')
         return
+      } finally {
+        setCreatingThread(false)
       }
     }
 
@@ -236,6 +354,7 @@ export default function Chat() {
       created_at: new Date().toISOString(),
     }
     setMessages((prev) => [...prev, tempUserMsg])
+    setStreamingThreadId(threadId)
     setIsStreaming(true)
     setStreamingContent('')
     setToolSteps([])
@@ -263,7 +382,9 @@ export default function Chat() {
             content: fullResponse,
             created_at: new Date().toISOString(),
           }
-          setMessages((prev) => [...prev, assistantMsg])
+          if (activeThreadIdRef.current === threadId) {
+            setMessages((prev) => [...prev, assistantMsg])
+          }
           setIsStreaming(false)
           setStreamingContent('')
           setLiveSubAgentTrace(null)
@@ -388,7 +509,21 @@ export default function Chat() {
     }
   }
 
+  const streamingHere = isStreaming && streamingThreadId === activeThreadId
+
   const hasReadyDocs = files.some((f) => f.status === 'ready' && f.metadata)
+
+  const blockedHint = !buildingsLoaded
+    ? 'loading buildings...'
+    : buildingsSaving > 0
+      ? 'saving buildings...'
+      : selectedBuildings.length > 0
+        ? isStreaming && !streamingHere
+          ? 'another chat is still being answered...'
+          : undefined
+        : activeThreadId && messages.length > 0
+          ? 'this chat has no building - open a new chat'
+          : 'tick a building'
 
   return (
     <div className="flex h-screen gap-2 p-2">
@@ -414,8 +549,17 @@ export default function Chat() {
               onDelete={handleDeleteFile}
               onStatusUpdate={handleStatusUpdate}
               metadataSchema={metadataSchema}
+              buildings={buildings}
+              selectedBuildings={selectedBuildings}
             />
             <div className="glass flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl">
+              <BuildingPicker
+                buildings={buildings}
+                selected={selectedBuildings}
+                locked={locked}
+                busy={buildingsSaving > 0 || creatingThread}
+                onChange={handleBuildingsChange}
+              />
               {hasReadyDocs && metadataSchema && (
                 <div className="border-b border-border/60">
                   <button
@@ -449,13 +593,19 @@ export default function Chat() {
               )}
               <MessageList
                 messages={messages}
-                streamingContent={streamingContent}
-                isStreaming={isStreaming}
-                liveSubAgentTrace={liveSubAgentTrace}
-                toolSteps={toolSteps}
-                isToolThinking={isToolThinking}
+                streamingContent={streamingHere ? streamingContent : ''}
+                isStreaming={streamingHere}
+                liveSubAgentTrace={streamingHere ? liveSubAgentTrace : null}
+                toolSteps={streamingHere ? toolSteps : []}
+                isToolThinking={streamingHere && isToolThinking}
               />
-              <MessageInput onSend={handleSendMessage} onStop={handleStopStreaming} disabled={isStreaming} isStreaming={isStreaming} />
+              <MessageInput
+                onSend={handleSendMessage}
+                onStop={handleStopStreaming}
+                disabled={isStreaming || creatingThread}
+                isStreaming={streamingHere}
+                blockedHint={blockedHint}
+              />
             </div>
           </>
         )}

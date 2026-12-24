@@ -96,47 +96,8 @@ check("pure: same chunk text -> same range twice",
       ing._csv_chunk_page_range(csv_chunk) == ing._csv_chunk_page_range(csv_chunk))
 
 
-# ── title= only ever reaches the API for RETRIEVAL_DOCUMENT ────────────────
-print("\nembed_text()/embed_batch(): title= plumbing (no network)")
-
-captured = []
-class _FakeEmbedding:
-    def __init__(self):
-        self.values = [0.0]
-class _FakeResponse:
-    def __init__(self, n):
-        self.embeddings = [_FakeEmbedding() for _ in range(n)]
-
-def _fake_embed_with_retry(func, *args, **kwargs):
-    captured.append(dict(kwargs.get("config") or {}))
-    contents = kwargs.get("contents")
-    n = len(contents) if isinstance(contents, list) else 1
-    return _FakeResponse(n)
-
-ing._embed_with_retry = _fake_embed_with_retry
-
-captured.clear()
-ing.embed_text("hello")
-check("no title given -> config carries no 'title' key", "title" not in captured[-1], captured[-1])
-
-captured.clear()
-ing.embed_text("hello", title="Fire Fighting")
-check("title given + DOCUMENT task -> config carries it", captured[-1].get("title") == "Fire Fighting", captured[-1])
-
-captured.clear()
-ing.embed_text("hello", task_type=ing.TASK_TYPE_QUERY, title="Fire Fighting")
-check("title given but QUERY task -> dropped, never sent", "title" not in captured[-1], captured[-1])
-
-captured.clear()
-ing.embed_batch(["a", "b"])
-check("embed_batch with no title -> config carries no 'title' key", "title" not in captured[-1], captured[-1])
-
-captured.clear()
-ing.embed_batch(["a", "b"], title="Fire Fighting")
-check("embed_batch with a title -> one title per batch call", captured[-1].get("title") == "Fire Fighting", captured[-1])
-
-
-# ── the flag-off guard: byte-identical to today's output ───────────────────
+# ── the flag-off guard: the stored rows carry no identity ──────────────────
+# (what is sent to the embedding model is tested in test_embedding_model.py)
 print("\n_embed_and_build_chunk_rows(): flag OFF reproduces today's output")
 
 _clear_flag()
@@ -152,7 +113,7 @@ ing.embed_batch = _fake_embed_batch
 
 chunks = ["chunk one body text", "chunk two body text"]
 embed_calls.clear()
-rows_off = ing._embed_and_build_chunk_rows(chunks, "doc-1", "user-1", "hwu_x.md", "/om-firefighting")
+rows_off = ing._embed_and_build_chunk_rows(chunks, "doc-1", "user-1", "site_x.md", "/om-firefighting")
 
 # This is literally the pre-chunk_identity code from ingest_document/_update.
 expected_off = [
@@ -169,8 +130,8 @@ expected_off = [
 
 check("flag OFF: rows are byte-identical to the pre-change shape", rows_off == expected_off,
       f"\n  got: {rows_off}\n  want: {expected_off}")
-check("flag OFF: embed_batch received the RAW chunks, untouched",
-      embed_calls == [{"texts": chunks, "title": None}], embed_calls)
+check("flag OFF: embed_batch received the RAW chunks, untouched, and the file's name as title",
+      embed_calls == [{"texts": chunks, "title": "site x"}], embed_calls)
 check("flag OFF: no identity columns leak onto the row at all",
       all("doc_title" not in r and "file_name" not in r and "folder_path" not in r for r in rows_off),
       rows_off)

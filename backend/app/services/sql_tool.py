@@ -16,6 +16,7 @@ from google import genai
 from google.genai import types as genai_types
 from langsmith import traceable
 
+from app.services.db_read import read_rows
 from app.services.llm_config import apply_llm_seed
 from app.services.settings import get_llm_api_key, get_llm_model
 from app.services.sql_loop import (LITERAL_ELSEWHERE_LEAD, PREVIOUS_SQL_MARKER, VALUES_LEAD,
@@ -618,12 +619,12 @@ def _load_table_cards(user_id: str | None = None, supabase_client=None) -> list[
             # cards 40 times changes the top-3 on 39 of 70 questions. Ordering the read
             # does not make the tie-break RIGHT (that is a separate, measured change); it
             # makes it the SAME every time, which is the precondition for measuring it.
-            res = (supabase_client.table("table_cards")
-                   .select("table_name, card")
-                   .eq("user_id", user_id)
-                   .order("table_name")
-                   .execute())
-            rows = getattr(res, "data", None) or []
+            # Tried again on a time-out: "no cards" is kept for _TABLE_CARDS_TTL, so one slow
+            # moment would leave every question of that time without table descriptions.
+            rows = read_rows(lambda: supabase_client.table("table_cards")
+                             .select("table_name, card")
+                             .eq("user_id", user_id)
+                             .order("table_name"), "the table cards")
             # A row whose `card` is not an object is skipped rather than fatal: the
             # router's own guard would survive it, but failing here would defeat the
             # point of the fallback chain.
